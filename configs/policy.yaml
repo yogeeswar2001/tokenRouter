@@ -1,0 +1,22 @@
+backbone_tier: backbone
+
+# Illustrative proxy prices. Input and output rates are per million tokens.
+price_tiers:
+  backbone:
+    price_in: 0.02
+    price_out: 0.0
+  small_7b:
+    max_params_b: 7
+    price_in: 0.03
+    price_out: 0.09
+    flat_per_call: 0.0001
+  small_8b:
+    max_params_b: 8
+    price_in: 0.04
+    price_out: 0.12
+    flat_per_call: 0.00013
+  small_9b:
+    max_params_b: 9
+    price_in: 0.05
+    price_out: 0.15
+    flat_per_call: 0.00016

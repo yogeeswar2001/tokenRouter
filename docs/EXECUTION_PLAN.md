@@ -1,0 +1,78 @@
+# Token Router Execution Plan
+
+Work through the five parts in order and run each part's acceptance checks before advancing. The [implementation spec](IMPLEMENTATION_SPEC.md) defines the interfaces, math, priorities and scope. Record blockers and attempted fixes in `docs/BLOCKERS.md` and use the spec's fallbacks where applicable.
+
+## Part 1. Select and prepare the dataset
+
+### What to implement
+
+1. Create the repository scaffold needed for the data pipeline. Set up Python 3.11, YAML configs with CLI overrides, seeding, and run directories that capture the resolved config, Git revision and outputs. Add the dependency smoke check and support staged data and model weights for offline Slurm jobs on Cook.
+2. Implement `scripts/00_inspect_data.py`. Inspect LLMRouterBench's lightweight pool for prompt text, label values and correctness criteria, model coverage, tokens and costs. Record the archive layout and a truncated sample per dataset.
+3. Apply the dataset gate. Use LLMRouterBench if raw prompts are recoverable, at least three benchmark families have clean binary correctness labels or an unambiguous mapping to them, and the same group of at least 12 models shares at least 3,000 prompts. Otherwise inspect EmbedLLM's outcome splits and order files, verify text and model alignment, and document any inferred source families. Record the decision in `docs/DATA_NOTES.md`.
+4. Implement the selected loader and `scripts/01_prepare_data.py`. Exclude unsuitable benchmark families and record why. Keep queries meeting the spec's model-coverage rule and store outcomes with an observation mask. Deduplicate near-identical prompts, including reordered multiple-choice options, before splitting. Save the canonical `RouterDataset` with provenance, available token data and configurable proxy costs for the lightweight pool.
+5. Persist seeded query and model splits. Hold out one or two whole families for out-of-distribution (OOD) testing. Stratify the remaining queries by family into 70% train, 10% validation and 20% test. Designate the dev and evaluation models and expose explicit fold indices for shared training, anchors and evaluation.
+
+### How to check
+
+- Run the dependency smoke script. Confirm it reports the device and, on Cook, the GPU memory. Run data preparation twice with the same config and seed and compare split indices and result summaries.
+- Review `docs/DATA_NOTES.md` for evidence for every dataset-gate criterion, the counts of prompts covered by at least 15 models, and the reason for the selected source. Check `artifacts/reports/data_summary.json` for query and model counts, exclusions, missingness and cost kind.
+- Run `tests/test_loader_contract.py` and `tests/test_splits.py`. Verify unique query IDs, aligned arrays, binary observed labels, the configured coverage floor, and round-trip loading. Check that duplicate groups cannot cross splits, OOD families are isolated, anchor pools exclude both test sets, and each held-out model is excluded from its shared training and calibration indices.
+
+## Part 2. Extract features and train the shared scorer
+
+### What to implement
+
+1. Implement `scripts/02_extract_features.py` and a versioned prompt formatter shared with the gateway. Extract `prefill_last` and `prefill_multi` from frozen Qwen2.5-0.5B hidden states using mask-aware last-token and mean pooling. Apply the spec's 2,048-token head-and-tail truncation, store flags and token counts, and use length-sorted fp16 batches on GPU with batch-size reduction on out-of-memory errors. Extract the `semantic` baseline with all-mpnet-base-v2.
+2. Save feature arrays and metadata under `artifacts/features/` with ordered query IDs and configuration hashes. Read hidden dimensions from the model configuration and restore the original query order after batching.
+3. Implement `scripts/03_train.py`. Train the shared projector and bilinear scorer with masked, regularized binary cross-entropy and validation early stopping. Use dev-model validation results to choose shared settings. Save a versioned bundle, training curves and projected query vectors for each encoder and held-out model. Also train an all-model reference for routing replay.
+4. Fit temperature scaling on validation outcomes from each fold's shared models. Implement log loss, Brier score, ECE, AUROC, AUPRC, pairwise ranking accuracy, reliability curves and query- and model-level bootstrap utilities.
+
+### How to check
+
+- Verify that all three feature caches have one finite vector per query, reload exactly and reject mismatched query IDs or config hashes. Test a prompt alone and in a padded batch and compare its vector within fp16 tolerance.
+- Confirm `artifacts/reports/features.json` contains truncation rates by family, batch-size-one prefill timing and peak GPU memory under the 12 GB budget.
+- Verify that masked outcomes have no effect on training and that each fold bundle excludes its held-out model. Check that synthetic validation log loss comes within 5% of the Bayes optimum and compare real validation log loss with the best constant per model. The spec's training gate requires the learned scorer to beat that constant.
+- Run `tests/test_metrics.py` against reference metric values and edge cases. On synthetic overconfident predictions, verify that temperature scaling improves or preserves validation log loss. Confirm that the run records metrics before and after calibration.
+
+## Part 3. Onboard new models and run the principal experiment
+
+### What to implement
+
+1. Fit only the new model's vector `u` and bias `b` with MAP logistic regression, using a prior centered on the shared models. Compute its Laplace posterior, predictive probability and capped conservative routing score. Record raw and temperature-scaled predictions and use dev-model results to choose calibration and onboarding settings.
+2. Implement random, family-stratified and active anchor selection. For the main encoder comparison, share random and stratified anchor IDs across variants. In the active-selection experiment, share the initial random anchors and let each variant pick later prompts using its own uncertainty and diversity scores. Reveal labels only for selected, observed anchors.
+3. Implement `scripts/04_run_lomo.py` for the three core encoders, the constant and prior-only baselines, and any additional spec baselines within the time budget. Run the core comparison at 10, 25, 50, 100 and 200 labels across five anchor seeds. Reuse each fold's trained bundle across budgets, strategies and anchor seeds.
+4. Save per-query predictions and long-format metrics by model, budget, strategy, seed, split and slice. Compute paired 95% intervals across queries and held-out models, onboarding curves, the label-efficiency table and the calibration plot at 50 labels. Run the within-family difficulty probe on `z` and dimension-matched semantic embeddings, with confidence intervals.
+
+### How to check
+
+- Run `tests/test_onboard.py`. Verify finite fits for all-correct anchors, cosine similarity above 0.9 for a known synthetic vector at 200 labels, the posterior variance and predictive probability limits, and `p_lcb <= p`. Compare active and random selection on posterior trace at 25 labels across 20 synthetic seeds.
+- Instrument label access. Confirm each strategy stays within its label budget and reads only selected anchors. Check that fitting updates the new model's vector and bias with the shared projector, scorer and calibration frozen. Verify shared anchor IDs in the main comparison and shared initial anchor IDs in the active comparison.
+- Run `scripts/04_run_lomo.py --smoke` on three models and two families and check the spec's ten-minute target. On Cook, complete the full run for at least eight held-out models across `semantic`, `prefill_last` and `prefill_multi`. Verify that the outputs contain separate in-distribution and OOD results, per-model metrics and the data needed to regenerate the figures and confidence intervals.
+
+## Part 4. Implement routing, offline replay and the gateway
+
+### What to implement
+
+1. Implement the per-request policy. Filter candidates by context, tool and JSON capabilities, privacy and availability. Choose the lowest-cost feasible model that clears the quality target and any latency constraint. Use train-derived cost estimates and the conservative score for newly onboarded models. Handle an empty feasible set with the specified fallback or abstention.
+2. Implement `scripts/05_routing_eval.py`. Sweep the quality threshold and compare the learned policy with the spec's routing baselines and offline oracle. Run the all-model, 50-anchor onboarding and no-held-out-model pool settings. Measure accuracy, cost per request, cost per successful task, cost at matched quality and area under the normalized quality-cost curve. Include prefill cost and record Pareto frontiers with query-bootstrap intervals.
+3. Build the FastAPI gateway with non-streaming OpenAI-compatible chat completions, a versioned model registry, mock and replay adapters, and CPU or GPU prefill outside the event loop. Add deadlines, bounded retries, circuit breakers and eligible fallback, including a default fallback for encoder failure. Expose `/healthz`, `/metrics`, routing headers and structured logs with outcomes when known.
+
+### How to check
+
+- Test that eligibility constraints hold even when an ineligible model has the highest score or is configured as the default. Verify threshold selection, latency handling, the strongest-eligible fallback and the error when every candidate is ineligible.
+- In replay, verify that the policy selects a model before the evaluator reads realized test outcomes or costs. Record coverage for any missing outcomes. On the evaluated cohort, check that strongest-only matches that model's observed accuracy and that the oracle bounds the policies. Report the comparison with the cost-matched random mixture using the measured results.
+- Launch `make serve` and call the chat endpoint, `/healthz` and `/metrics`. Use adapter integration tests to verify privacy filtering, primary failure and encoder failure fallback, breaker recovery, deadline enforcement and startup refusal for a mismatched encoder version. Inspect the response headers, JSON request log and encode, score and policy histograms.
+
+## Part 5. Measure system performance and generate the report
+
+### What to implement
+
+1. Implement `scripts/06_make_report.py` to build `docs/RESULTS.md` and its figures and tables from saved artifacts. Include dataset provenance, the onboarding comparisons, the difficulty probe and the routing results. Apply the spec's priority and cut order for optional experiments and record skipped runs.
+2. If the systems experiments fit the time budget, implement `scripts/07_bench_overhead.py`, the Locust chat workload and `scripts/08_failure_injection.py`. Measure encode, score and policy latency on CPU and GPU, compare prefill cost with expected savings, and test the gateway under increasing load and injected failures. Save latency percentiles, throughput, error rate, router overhead and any observed break-even point.
+3. Finish the README, `docs/LIMITATIONS.md` and resume material. Include Docker and Cook instructions, a chat request example, dataset filters, prior work and the limitations of benchmark labels and proxy costs.
+
+### How to check
+
+- Run the report generator against the saved run artifacts. Open the generated report and verify all figures and tables resolve, every result traces to a run, and each cost figure and table labels the cost kind. Check that the conclusion reflects the observed differences and confidence intervals, including a null result if supported.
+- For systems experiments that ran, verify `artifacts/reports/systems.json` has numeric p50, p95 and p99 latency, throughput, error rate and isolated router overhead. Verify that the failure report compares the same scenarios with and without fallback and the breaker.
+- Run `make build`, `make smoke` and `make test`, plus the no-Docker smoke on Cook. Confirm that the README commands match the implemented entry points, the full onboarding run meets the eight-model minimum, and every reported number has a source artifact.
