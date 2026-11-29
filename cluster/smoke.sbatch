@@ -17,7 +17,10 @@ module load llm-r580/2026.09
 cd "${SLURM_SUBMIT_DIR:?Submit from the project root}"
 
 export PYTHONPATH=src
+export PYTHONPYCACHEPREFIX="$PWD/.venv/cache/pyc"
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+export MPLCONFIGDIR="$PWD/.venv/cache/matplotlib"
+export HF_HOME="$PWD/.venv/cache/huggingface"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
