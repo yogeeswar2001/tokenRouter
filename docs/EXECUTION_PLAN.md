@@ -25,6 +25,7 @@ Work through the five parts in order and run each part's acceptance checks befor
 1. Implement `scripts/02_extract_features.py` and a versioned prompt formatter shared with the gateway. Extract `prefill_last` and `prefill_multi` from frozen Qwen2.5-0.5B hidden states using mask-aware last-token and mean pooling. Apply the spec's 2,048-token head-and-tail truncation, store flags and token counts, and use length-sorted fp16 batches on GPU with batch-size reduction on out-of-memory errors. Extract the `semantic` baseline with all-mpnet-base-v2.
 2. Save feature arrays and metadata under `artifacts/features/` with ordered query IDs and configuration hashes. Read hidden dimensions from the model configuration and restore the original query order after batching.
 3. Implement `scripts/03_train.py`. Train the shared projector and bilinear scorer with masked, regularized binary cross-entropy and validation early stopping. Use dev-model validation results to choose shared settings. Save a versioned bundle, training curves and projected query vectors for each encoder and held-out model. Also train an all-model reference for routing replay.
+   Add opt-in backup of completed bundles to a private Hugging Face model repository. Record the exact repository path and commit for each run. Support publishing an existing bundle from another machine when Cook runs offline.
 4. Fit temperature scaling on validation outcomes from each fold's shared models. Implement log loss, Brier score, ECE, AUROC, AUPRC, pairwise ranking accuracy, reliability curves and query- and model-level bootstrap utilities.
 
 ### How to check
@@ -32,7 +33,60 @@ Work through the five parts in order and run each part's acceptance checks befor
 - Verify that all three feature caches have one finite vector per query, reload exactly and reject mismatched query IDs or config hashes. Test a prompt alone and in a padded batch and compare its vector within fp16 tolerance.
 - Confirm `artifacts/reports/features.json` contains truncation rates by family, batch-size-one prefill timing and peak GPU memory under the 12 GB budget.
 - Verify that masked outcomes have no effect on training and that each fold bundle excludes its held-out model. Check that synthetic validation log loss comes within 5% of the Bayes optimum and compare real validation log loss with the best constant per model. The spec's training gate requires the learned scorer to beat that constant.
+- Verify that a bundle restored from its recorded Hugging Face commit passes checksum validation and produces the same scores as the local copy. Simulate a failed upload and confirm the saved bundle can be published on retry without retraining.
 - Run `tests/test_metrics.py` against reference metric values and edge cases. On synthetic overconfident predictions, verify that temperature scaling improves or preserves validation log loss. Confirm that the run records metrics before and after calibration.
+
+### Run Part 2 on Cook
+
+From your Mac, copy the updated `cluster/`, `configs/`, `scripts/`, `src/`, `tests/`, `Makefile`, `pyproject.toml` and `uv.lock` to the Cook checkout along with `data/processed/llmrouterbench_lightweight/`. Use Cook's existing project `.venv`. On its login node, sync dependencies and stage the public checkpoints.
+
+```bash
+cd ~/tokenRouter
+UV_CACHE_DIR="$PWD/.venv/cache/uv" \
+  .venv/bin/uv sync --locked --all-extras --no-install-project \
+  --inexact --no-python-downloads --python .venv/bin/python
+HF_HOME="$PWD/.venv/cache/huggingface" make stage-models
+```
+
+Run the small extraction and training jobs first. Inspect the Slurm logs and `artifacts/reports/features_smoke.json` before queuing the full runs.
+
+```bash
+smoke_job=$(sbatch --parsable cluster/router_features_train.sbatch features --smoke)
+sbatch --dependency="afterok:$smoke_job" cluster/router_features_train.sbatch train --smoke
+```
+
+To back up finished bundles automatically, set `hf_repo: OWNER/PRIVATE_REPO` in `configs/train.yaml` and load the token from the ignored `.env` before submitting the full training jobs. Training saves the bundle locally first. With `hf_repo: null`, the run saves the bundle locally. Smoke runs and tuning also save their outputs locally.
+
+```bash
+set -a
+source .env
+set +a
+```
+
+Full extraction writes the three feature caches once. Tuning uses the dev models to select common scorer settings, then the array trains one bundle per encoder and model fold. The prepared dataset has 15 evaluation folds plus the full-pool reference, giving 48 tasks across the three encoders.
+
+```bash
+features_job=$(sbatch --parsable cluster/router_features_train.sbatch features)
+tune_job=$(sbatch --parsable --dependency="afterok:$features_job" \
+  cluster/router_features_train.sbatch train --tune --write-tuned-config)
+sbatch --dependency="afterok:$tune_job" --array=0-47%1 cluster/router_features_train.sbatch train-array 16
+```
+
+The training jobs allow Hub access by default. Use `HF_HUB_OFFLINE=1` when submitting an offline job. To retry an upload from disk or publish an existing run from a terminal with network access, load the token there and run the command below. You can override the configured destination with `--publish-to OWNER/PRIVATE_REPO`.
+
+```bash
+set -a
+source .env
+set +a
+PYTHONPATH=src .venv/bin/python scripts/03_train.py --publish-only artifacts/runs/RUN_ID
+```
+
+Keep the run's `hub_backup.json` receipt. Use it from your local checkout to restore the same bundle and verify its checksums.
+
+```bash
+PYTHONPATH=src .venv/bin/python scripts/03_train.py \
+  --restore-receipt path/to/hub_backup.json --restore-to artifacts/bundles/RUN_ID
+```
 
 ## Part 3. Onboard new models and run the principal experiment
 

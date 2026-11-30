@@ -1,0 +1,21 @@
+seed: 3407
+paths:
+  processed: data/processed/llmrouterbench_lightweight
+  features: artifacts/features
+  reports: artifacts/reports
+  runs: artifacts/runs
+  hf_cache: .cache/hf
+device: auto
+smoke_rows_per_split: 8
+prefill:
+  model: Qwen/Qwen2.5-0.5B
+  revision: 060db6499f32faf8b98477b0a26969ef7d8b9987
+  layers: [8, 16, 24]
+  max_length: 2048
+  head_tokens: 512
+  batch_size: 8
+  latency_queries: 200
+semantic:
+  model: sentence-transformers/all-mpnet-base-v2
+  revision: e8c3b32edf5434bc2275fc9bab85f82640a19130
+  batch_size: 32

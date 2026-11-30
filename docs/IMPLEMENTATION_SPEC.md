@@ -215,7 +215,7 @@ def lomo_view(splits: Splits, held_out: int) -> LomoView
    - Feature sets to emit:
      - `prefill_last`: last-token vector of the final layer, shape `[N, 896]` (hidden size **[UNVERIFIED]**: read it from the model config).
      - `prefill_multi`: concatenation of last-token and masked-mean at all configured layers.
-   - Truncation: `max_length=2048`, keeping the first 512 and last 1,536 tokens when the prompt is longer. Store per-query `n_tokens` and `truncated` flags. Never truncate silently; report the truncation rate per family.
+   - Truncation: `max_length=2048`, keeping the first 512 and last 1,536 tokens when the prompt is longer. Store per-query `n_tokens` and `truncated` flags. Never truncate silently; report the truncation rate per family. See [long-prompt feature extraction](#13-future-work-long-prompt-feature-extraction) for full-prompt alternatives.
    - Sort by length for batching, restore the original order, use fp16 on GPU. Batch size is configurable (default 8, auto-reduce on OOM).
    - Record median prefill latency per query (batch-size-1 timing on a sample of 200 queries), saved for Part 10.
 2. `features/semantic.py`: `sentence-transformers/all-mpnet-base-v2` embeddings (768-d), same ordering.
@@ -247,6 +247,8 @@ Initialise `U ~ N(0, 0.1²)`, `b = 0`.
 - AdamW (lr 1e-3, weight decay 1e-4), up to 100 epochs, early stopping on **validation** log loss (patience 10), restore the best weights. Keep all feature tensors on the GPU if they fit (about 11k x 5.4k fp16 is small).
 - Train once **per held-out model** (`shared_models` excludes `F`), per feature variant, per seed. Also train a reference "all models" router for the routing experiments.
 - Save a `TrainedRouter` bundle: projector weights, `U`, `b`, model ids, `d`, feature-set name, `encoder_version` (hash of backbone + feature config + projector weights), training config.
+- Add an opt-in Hugging Face backup to `scripts/03_train.py`. Save the complete bundle locally first, including its calibration and the exact backbone revision. Set `hf_repo` in `configs/train.yaml` to publish finished full-training bundles to a private model repository under the run ID. Record the repository, subfolder and full Hub commit hash in the run directory so the same bundle can be restored under `artifacts/`.
+- Support retrying publication from an existing run directory. If Cook cannot reach the Hub, leave the bundle on disk and publish from a host with network access. Use a Hugging Face token scoped to the destination and supplied through the environment.
 - Cache `Z` for all queries (train, val, test, OOD) from the final projector.
 
 **Hyperparameter tuning** uses **dev models and validation queries only**: grid over `d ∈ {16, 32, 64}`, `λ ∈ {1e-4, 1e-3, 1e-2}`, dropout, layer set (ablation: last layer only vs. multi-layer). Write the chosen values to `configs/train.yaml` and log the full grid.
@@ -595,3 +597,13 @@ Use reinforcement learning from human feedback (RLHF) at the routing layer. The 
 - **Retry the current prompt.** After a bad rating, reroute the original prompt to a different eligible model with the highest predicted chance of satisfying the request, subject to the request's privacy, capability and budget constraints. If no alternative is eligible, tell the user.
 - **Improve future routing.** Use the rated prompt's vector `z` and the binary rating to update the responding model's `u_m`. Start with regularized logistic updates in batches, using the current `u_m` as the prior and the frozen encoder to embed prompts. Use the updated vector when scoring later requests so feedback affects how the model ranks for similar prompts.
 - **Evaluate the feedback loop.** Compare against the fixed router on positive rating rate, retry success and cost per request. Measure how often users submit ratings alongside those results.
+
+---
+
+## 13. Future work: Long-prompt feature extraction
+
+Evaluate ways to let the router's prompt vector reflect information anywhere in a long prompt, including the middle and relationships between distant passages.
+
+- **Full-context prefill.** Run one forward pass over the entire prompt when it fits the backbone's context window and the router's memory and latency budgets. Pool the resulting activations into one feature vector for the scorer.
+- **Chunked prefill with aggregation.** For longer prompts, encode overlapping chunks that together cover the entire prompt. Give each chunk's pooled vector and original position to a small attention-based aggregator that learns to combine evidence across chunks into one prompt vector.
+- **Evaluate what the router retains.** Compare both approaches with head-and-tail truncation on the same long prompts and model outcomes. Include prompts with decisive details in the middle and prompts that require combining details far apart. Compare prediction log loss, routing accuracy, prefill latency and peak GPU memory by prompt length.

@@ -1077,7 +1077,9 @@ loadtest = [
     { name = "locust" },
 ]
 ml = [
+    { name = "huggingface-hub" },
     { name = "matplotlib" },
+    { name = "safetensors" },
     { name = "scikit-learn" },
     { name = "scipy" },
     { name = "sentence-transformers" },
@@ -1091,6 +1093,7 @@ requires-dist = [
     { name = "datasketch", specifier = ">=1.6,<2" },
     { name = "fastapi", marker = "extra == 'gateway'", specifier = ">=0.115,<1" },
     { name = "httpx", marker = "extra == 'gateway'", specifier = ">=0.27,<1" },
+    { name = "huggingface-hub", marker = "extra == 'ml'", specifier = ">=0.34,<1" },
     { name = "locust", marker = "extra == 'loadtest'", specifier = ">=2.32,<3" },
     { name = "matplotlib", marker = "extra == 'ml'", specifier = ">=3.8,<4" },
     { name = "numpy", specifier = ">=1.26,<2" },
@@ -1099,6 +1102,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=16,<25" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "safetensors", marker = "extra == 'ml'", specifier = ">=0.4,<1" },
     { name = "scikit-learn", marker = "extra == 'ml'", specifier = ">=1.5,<2" },
     { name = "scipy", marker = "extra == 'ml'", specifier = ">=1.12,<2" },
     { name = "sentence-transformers", marker = "extra == 'ml'", specifier = ">=3.3,<6" },

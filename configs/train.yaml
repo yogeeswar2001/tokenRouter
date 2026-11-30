@@ -1,0 +1,24 @@
+seed: 3407
+paths:
+  features_config: configs/features.yaml
+  runs: artifacts/runs
+device: auto
+hf_repo: yogeeSena/tokenRouter
+model:
+  dimension: 32
+  width: 256
+  dropout: 0.1
+optimizer:
+  lr: 0.001
+  weight_decay: 0.0001
+  lambda_u: 0.001
+  lambda_b: 0.001
+  batch_size: 256
+  epochs: 100
+  patience: 10
+tuning:
+  dimensions: [16, 32, 64]
+  regularization: [0.0001, 0.001, 0.01]
+  dropout: [0.0, 0.1]
+  epochs: 30
+smoke_epochs: 3

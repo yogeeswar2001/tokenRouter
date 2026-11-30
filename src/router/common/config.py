@@ -58,11 +58,16 @@ def load_config(path: Path, overrides: Sequence[str] = ()) -> Config:
     return _freeze(config)
 
 
+def script_parser(description: str, config_path: str = "configs/data.yaml") -> argparse.ArgumentParser:
+    """Build an argument parser with common settings for a pipeline entry point."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--config", type=Path, default=project_path(config_path))
+    parser.add_argument("--override", action="append", default=[])
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    return parser
+
+
 def script_config(description: str) -> Config:
     """Parse data-pipeline arguments and configure console logging."""
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "configs/data.yaml")
-    parser.add_argument("--override", action="append", default=[])
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    args = script_parser(description).parse_args()
     return load_config(args.config, args.override)
