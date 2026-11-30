@@ -248,7 +248,7 @@ Initialise `U ~ N(0, 0.1²)`, `b = 0`.
 - Train once **per held-out model** (`shared_models` excludes `F`), per feature variant, per seed. Also train a reference "all models" router for the routing experiments.
 - Save a `TrainedRouter` bundle: projector weights, `U`, `b`, model ids, `d`, feature-set name, `encoder_version` (hash of backbone + feature config + projector weights), training config.
 - Add an opt-in Hugging Face backup to `scripts/03_train.py`. Save the complete bundle locally first, including its calibration and the exact backbone revision. Set `hf_repo` in `configs/train.yaml` to publish finished full-training bundles to a private model repository under the run ID. Record the repository, subfolder and full Hub commit hash in the run directory so the same bundle can be restored under `artifacts/`.
-- Support retrying publication from an existing run directory. If Cook cannot reach the Hub, leave the bundle on disk and publish from a host with network access. Use a Hugging Face token scoped to the destination and supplied through the environment.
+- Support retrying publication from an existing run directory. If Cook cannot reach the Hub, leave the bundle on disk and publish from a host with network access. Use the standard Hugging Face Hub credentials, including the saved `hf auth login` session, with write access to the destination.
 - Cache `Z` for all queries (train, val, test, OOD) from the final projector.
 
 **Hyperparameter tuning** uses **dev models and validation queries only**: grid over `d ∈ {16, 32, 64}`, `λ ∈ {1e-4, 1e-3, 1e-2}`, dropout, layer set (ablation: last layer only vs. multi-layer). Write the chosen values to `configs/train.yaml` and log the full grid.

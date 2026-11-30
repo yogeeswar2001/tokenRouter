@@ -14,13 +14,14 @@ import torch
 import yaml
 
 from router.common.config import Config, load_config, plain_config, project_path, script_parser
+from router.common.continuation import Stop, resume_run, run_with_signals
 from router.common.runs import start_run, write_json, write_results, write_text
 from router.data.schema import RouterDataset
 from router.data.splits import Splits, load_splits, lomo_view
 from router.eval.metrics import log_loss, probability_metrics, reliability_curve
 from router.features.cache import FEATURE_NAMES, cache_root, definition, load_features, query_rows
 from router.features.runtime import select_device
-from router.models.bundle import save_bundle
+from router.models.bundle import load_bundle, save_bundle
 from router.models.calibration import fit_temperature, probabilities
 from router.models.hub import publish_bundle, restore_bundle
 from router.train import TrainingRows, fit_shared, project_all
@@ -53,6 +54,7 @@ def fit_configuration(config: Config, settings: Config, *, epochs: int) -> Confi
 def tune(
     config: Config, feature_config: Config, dataset: RouterDataset, splits: Splits,
     rows: np.ndarray, device: torch.device, run: Path, write_config: Path | None,
+    *, resume: bool = False, stop: Stop | None = None,
 ) -> None:
     """Choose one architecture for all variants from dev labels only."""
     models = np.asarray(splits.dev_models, dtype=np.int64)
@@ -67,20 +69,28 @@ def tune(
             select_training_rows(dataset, features, rows, splits.train_q, models),
             select_training_rows(dataset, features, rows, splits.val_q, models),
         )
-    records: list[dict[str, Any]] = []
     table_path = run / "grid.parquet"
-    for dimension, regularization, dropout in itertools.product(
-        grid["dimensions"], grid["regularization"], grid["dropout"]
-    ):
+    records: list[dict[str, Any]] = pd.read_parquet(table_path).to_dict("records") if table_path.exists() else []
+    trials = itertools.product(grid["dimensions"], grid["regularization"], grid["dropout"], FEATURE_NAMES)
+    for index, (dimension, regularization, dropout, name) in enumerate(trials):
+        if stop is not None:
+            stop.check()
+        if index < len(records):
+            continue
         settings = {"dimension": dimension, "regularization": regularization, "dropout": dropout}
         trial = fit_configuration(config, settings, epochs=grid["epochs"])
-        LOGGER.info("Tuning %s on %d dev models", settings, len(models))
-        for name, (train, val) in data.items():
-            fit = fit_shared(train, val, trial, device)
-            records.append({
-                **settings, "feature": name, "best_epoch": fit.best_epoch, "val_log_loss": fit.best_val_loss,
-            })
+        LOGGER.info("Tuning %s on %d dev models with %s features", settings, len(models), name)
+        train, val = data[name]
+        checkpoint = run / f"trial-{index}.pt" if resume else None
+        fit = fit_shared(train, val, trial, device, checkpoint=checkpoint, stop=stop)
+        records.append({
+            **settings, "feature": name, "best_epoch": fit.best_epoch, "val_log_loss": fit.best_val_loss,
+        })
         write_results(table_path, pd.DataFrame(records))
+        if checkpoint is not None:
+            checkpoint.unlink(missing_ok=True)
+            if stop is not None:
+                stop.progress = True
     table = pd.DataFrame(records)
     columns = ["dimension", "regularization", "dropout"]
     average = table.groupby(columns)["val_log_loss"].mean()
@@ -105,6 +115,7 @@ def train_one(
     config: Config, feature_config: Config, dataset: RouterDataset, splits: Splits,
     rows: np.ndarray, feature: str, held_out: int | None, smoke: bool, device: torch.device,
     run: Path,
+    *, resume: bool = False, stop: Stop | None = None,
 ) -> None:
     """Train, calibrate and save a complete model bundle."""
     if held_out is None:
@@ -120,7 +131,8 @@ def train_one(
     train = select_training_rows(dataset, features, rows, train_q, model_idx)
     val = select_training_rows(dataset, features, rows, val_q, model_idx)
     started = perf_counter()
-    result = fit_shared(train, val, config, device)
+    checkpoint = run / "training.pt" if resume else None
+    result = fit_shared(train, val, config, device, checkpoint=checkpoint, stop=stop)
     truth, logits = val.y[val.mask], result.val_logits[val.mask]
     temperature = fit_temperature(logits, truth)
     raw, calibrated = probabilities(logits), probabilities(logits, temperature)
@@ -132,10 +144,14 @@ def train_one(
     constant = log_loss(truth, np.broadcast_to(per_model_rate, val.y.shape)[val.mask])
     # Each bundle carries the feature definition but not the training query IDs.
     bundle_feature = {key: meta[key] for key in ("definition", "config_hash", "details")}
-    bundle = save_bundle(
-        run / "bundle", result.scorer, dataset.models["model_id"].iloc[model_idx].tolist(),
-        bundle_feature, config, temperature,
-    )
+    bundle_dir = run / "bundle"
+    if resume and bundle_dir.exists():
+        bundle = load_bundle(bundle_dir)
+    else:
+        bundle = save_bundle(
+            bundle_dir, result.scorer, dataset.models["model_id"].iloc[model_idx].tolist(),
+            bundle_feature, config, temperature,
+        )
     z = project_all(result.scorer, features, config["optimizer"]["batch_size"])
     np.save(run / "z.npy", z, allow_pickle=False)
     write_json(run / "z_meta.json", {"qids": qids, "encoder_version": bundle.encoder_version, "shape": list(z.shape)})
@@ -152,15 +168,19 @@ def train_one(
         "val_raw": probability_metrics(truth, raw), "val_calibrated": probability_metrics(truth, calibrated),
         "val_constant_log_loss": constant, "beats_constant": log_loss(truth, raw) < constant,
     }
-    write_json(run / "summary.json", summary)
     write_json(run / "timing.json", {"wall_seconds": perf_counter() - started})
+    write_json(run / "summary.json", summary)
+    if checkpoint is not None:
+        checkpoint.unlink(missing_ok=True)
+        if stop is not None:
+            stop.progress = True
     LOGGER.info(
         "Saved %s. Validation log loss raw %.5f, calibrated %.5f, constant %.5f",
         run, log_loss(truth, raw), log_loss(truth, calibrated), constant,
     )
 
 
-def main() -> int:
+def main(stop: Stop | None = None) -> int:
     """Select one training fold, tuning, publication or restore."""
     parser = script_parser(__doc__ or "", "configs/train.yaml")
     parser.add_argument("--feature", choices=FEATURE_NAMES, default="prefill_multi")
@@ -174,6 +194,7 @@ def main() -> int:
     parser.add_argument("--write-tuned-config", action="store_true")
     parser.add_argument("--publish-to", help="Private Hugging Face model repository ID.")
     parser.add_argument("--restore-to", type=Path)
+    parser.add_argument("--work-dir", type=Path, help="Persist checkpoints across job allocations.")
     args = parser.parse_args()
 
     if args.restore_receipt:
@@ -207,9 +228,22 @@ def main() -> int:
     dataset = RouterDataset.load(directory)
     splits = load_splits(directory / "splits.json", dataset)
     rows = query_rows(splits, len(dataset.queries), feature_config, args.smoke)
+    resume = args.work_dir is not None
+
+    def open_run(name: str, resolved: Config, features: tuple[str, ...]) -> Path:
+        if not resume:
+            return start_run(name, resolved)
+        root = cache_root(feature_config, args.smoke)
+        inputs = (directory / "meta.json", directory / "splits.json", *(root / key / "meta.json" for key in features))
+        return resume_run(args.work_dir, name, resolved, inputs)
+
     if args.tune:
-        run = start_run("tune", {**config, "feature_config": feature_config})
-        tune(config, feature_config, dataset, splits, rows, device, run, args.config if args.write_tuned_config else None)
+        run = open_run("tune", {**config, "feature_config": feature_config}, FEATURE_NAMES)
+        if not (run / "summary.json").exists():
+            tune(
+                config, feature_config, dataset, splits, rows, device, run,
+                args.config if args.write_tuned_config else None, resume=resume, stop=stop,
+            )
         return 0
     if args.smoke:
         config = {**config, "optimizer": {**config["optimizer"], "epochs": config["smoke_epochs"]}}
@@ -226,11 +260,17 @@ def main() -> int:
         held_out = model_ids.index(args.held_out)
     backup_repo = None if args.smoke else repo_id
     config = {**config, "hf_repo": backup_repo}
-    run = start_run(f"train_{args.feature}", {
+    run = open_run(f"train_{args.feature}", {
         **config, "feature_config": feature_config, "feature": args.feature, "held_out": held_out, "smoke": args.smoke,
-    })
-    train_one(config, feature_config, dataset, splits, rows, args.feature, held_out, args.smoke, device, run)
-    if backup_repo:
+    }, (args.feature,))
+    if not (run / "summary.json").exists():
+        train_one(
+            config, feature_config, dataset, splits, rows, args.feature, held_out, args.smoke, device, run,
+            resume=resume, stop=stop,
+        )
+    if stop is not None:
+        stop.check()
+    if backup_repo and not (run / "hub_backup.json").exists():
         try:
             LOGGER.info("Saved Hub receipt to %s", publish_bundle(run, backup_repo))
         except Exception as error:
@@ -243,4 +283,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_with_signals(main))

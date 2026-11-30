@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 from pathlib import Path
@@ -19,10 +18,7 @@ def publish_bundle(run: Path, repo_id: str) -> Path:
     """Upload explicit bundle files and retain a pinned publication receipt."""
     directory = run / "bundle"
     load_bundle(directory)
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        raise RuntimeError("Set HF_TOKEN in the upload environment")
-    api = HfApi(token=token)
+    api = HfApi()
     api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
     if not api.repo_info(repo_id=repo_id, repo_type="model").private:
         raise ValueError("Router backups require a private Hugging Face model repository")
@@ -51,7 +47,7 @@ def restore_bundle(receipt: Path, directory: Path) -> TrainedRouter:
         for name in BUNDLE_FILES:
             file = hf_hub_download(
                 repo_id=source["repo_id"], repo_type="model", subfolder=source["subfolder"],
-                filename=name, revision=source["revision"], token=os.environ.get("HF_TOKEN"),
+                filename=name, revision=source["revision"],
             )
             shutil.copyfile(file, stage / name)
         bundle = load_bundle(stage)

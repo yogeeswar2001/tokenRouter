@@ -38,14 +38,23 @@ Work through the five parts in order and run each part's acceptance checks befor
 
 ### Run Part 2 on Cook
 
-From your Mac, copy the updated `cluster/`, `configs/`, `scripts/`, `src/`, `tests/`, `Makefile`, `pyproject.toml` and `uv.lock` to the Cook checkout along with `data/processed/llmrouterbench_lightweight/`. Use Cook's existing project `.venv`. On its login node, sync dependencies and stage the public checkpoints.
+Use the Cook login node for file transfer, environment setup, model downloads, job submission, and status checks. Copy the updated `cluster/`, `configs/`, `scripts/`, `src/`, `tests/`, `Makefile`, `pyproject.toml` and `uv.lock` to Cook along with `data/processed/llmrouterbench_lightweight/`.
+
+Use Cook's existing project `.venv`. On its login node, sync with prebuilt wheels and download the pinned public encoders directly from Hugging Face into `.cache/hf/`. The download command reuses cached files and only runs the downloader. All feature extraction, tuning, training, and calibration run in Slurm compute jobs.
 
 ```bash
 cd ~/tokenRouter
 UV_CACHE_DIR="$PWD/.venv/cache/uv" \
   .venv/bin/uv sync --locked --all-extras --no-install-project \
-  --inexact --no-python-downloads --python .venv/bin/python
-HF_HOME="$PWD/.venv/cache/huggingface" make stage-models
+  --inexact --no-build --no-python-downloads --python .venv/bin/python
+.venv/bin/hf version
+HF_HOME="$PWD/.venv/cache/huggingface" HF_HUB_OFFLINE=0 make stage-models
+```
+
+For a Cook checkout without Hub access, copy the existing cache from the project root on your Mac.
+
+```bash
+rsync -avR -e 'ssh -l YOUR_NETID@umass.edu' ./.cache/hf/ cook.cs.umass.edu:~/tokenRouter/
 ```
 
 Run the small extraction and training jobs first. Inspect the Slurm logs and `artifacts/reports/features_smoke.json` before queuing the full runs.
@@ -55,29 +64,24 @@ smoke_job=$(sbatch --parsable cluster/router_features_train.sbatch features --sm
 sbatch --dependency="afterok:$smoke_job" cluster/router_features_train.sbatch train --smoke
 ```
 
-To back up finished bundles automatically, set `hf_repo: OWNER/PRIVATE_REPO` in `configs/train.yaml` and load the token from the ignored `.env` before submitting the full training jobs. Training saves the bundle locally first. With `hf_repo: null`, the run saves the bundle locally. Smoke runs and tuning also save their outputs locally.
+To back up finished bundles automatically, set `hf_repo: OWNER/PRIVATE_REPO` in `configs/train.yaml` and check your existing Hugging Face CLI login on Cook. If needed, run `.venv/bin/hf auth login` with a token that can write to the private model repo. The training jobs use the same saved login as the CLI. Training saves the bundle locally first. With `hf_repo: null`, the run saves the bundle locally. Smoke runs and tuning also save their outputs locally.
 
 ```bash
-set -a
-source .env
-set +a
+.venv/bin/hf auth whoami
 ```
 
-Full extraction writes the three feature caches once. Tuning uses the dev models to select common scorer settings, then the array trains one bundle per encoder and model fold. The prepared dataset has 15 evaluation folds plus the full-pool reference, giving 48 tasks across the three encoders.
+Full extraction and tuning run in sequence on one GPU each. Once both succeed, the training array runs up to four independent single-GPU tasks at a time. The prepared dataset has 15 evaluation folds plus the full-pool reference, giving 48 tasks across the three encoders.
 
 ```bash
-features_job=$(sbatch --parsable cluster/router_features_train.sbatch features)
-tune_job=$(sbatch --parsable --dependency="afterok:$features_job" \
-  cluster/router_features_train.sbatch train --tune --write-tuned-config)
-sbatch --dependency="afterok:$tune_job" --array=0-47%1 cluster/router_features_train.sbatch train-array 16
+bash cluster/submit_router_training.sh
 ```
 
-The training jobs allow Hub access by default. Use `HF_HUB_OFFLINE=1` when submitting an offline job. To retry an upload from disk or publish an existing run from a terminal with network access, load the token there and run the command below. You can override the configured destination with `--publish-to OWNER/PRIVATE_REPO`.
+Cook sends a warning roughly ten minutes before the two-hour limit. The batch script forwards it to the worker. Extraction checkpoints completed batches and timing samples, tuning checkpoints completed trials and epochs within a trial, and training checkpoints at epoch boundaries. After a successful checkpoint, the script requeues the same job or array task. Each task resumes from its own `artifacts/cook_jobs/<job-or-array-task-id>/` directory. Keep the checkout and input files consistent while the jobs are running. A cancellation or an allocation that made no checkpoint progress exits without requesting a continuation.
+
+The training jobs allow Hub access by default. Use `HF_HUB_OFFLINE=1` when submitting an offline job. To retry a saved run's upload from your Mac, copy the run directory from Cook, check your local Hugging Face login, and run the command below. You can override the configured destination with `--publish-to OWNER/PRIVATE_REPO`.
 
 ```bash
-set -a
-source .env
-set +a
+.venv/bin/hf auth whoami
 PYTHONPATH=src .venv/bin/python scripts/03_train.py --publish-only artifacts/runs/RUN_ID
 ```
 

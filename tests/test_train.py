@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 import torch
 import yaml
+from huggingface_hub import constants
+from huggingface_hub.utils import build_hf_headers
 
 from router.eval.metrics import log_loss
 from router.models import hub
@@ -43,7 +45,7 @@ def test_train_uses_optional_yaml_backup_destination(
     run = tmp_path / "run"
     publications = []
 
-    def train(*args) -> None:
+    def train(*args, **kwargs) -> None:
         assert args[-1] == run
         (run / "bundle").mkdir(parents=True)
 
@@ -59,7 +61,7 @@ def test_train_uses_optional_yaml_backup_destination(
     monkeypatch.setitem(namespace, "query_rows", lambda *_: np.array([0]))
     monkeypatch.setitem(namespace, "start_run", lambda *_: run)
     monkeypatch.setitem(namespace, "train_one", train)
-    monkeypatch.setitem(namespace, "tune", lambda *_: None)
+    monkeypatch.setitem(namespace, "tune", lambda *_, **__: None)
     monkeypatch.setitem(namespace, "publish_bundle", publish)
     assert main() == 0
     assert publications == ([expected_repo] if expected_repo else [])
@@ -111,13 +113,18 @@ def test_private_backup_retry_and_restore(tmp_path: Path, monkeypatch: pytest.Mo
         {"definition": {"model": "encoder", "revision": "revision-one"}},
         {"seed": 42}, 1.2,
     )
-    monkeypatch.setenv("HF_TOKEN", "test-token")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.setattr(constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
+    login = tmp_path / "token"
+    login.write_text("test-token", encoding="utf-8")
+    monkeypatch.setattr(constants, "HF_TOKEN_PATH", str(login))
     revision = "a" * 40
     attempts = []
 
     class PrivateRepo:
-        def __init__(self, token: str) -> None:
-            assert token == "test-token"
+        def __init__(self) -> None:
+            assert build_hf_headers()["authorization"] == "Bearer test-token"
 
         def create_repo(self, **kwargs) -> None:
             assert kwargs["private"]
@@ -134,6 +141,7 @@ def test_private_backup_retry_and_restore(tmp_path: Path, monkeypatch: pytest.Mo
             return SimpleNamespace(oid=revision)
 
     def download(**kwargs) -> str:
+        assert "token" not in kwargs
         assert kwargs["revision"] == revision
         assert kwargs["subfolder"] == "runs/run-one"
         return str(run / "bundle" / kwargs["filename"])

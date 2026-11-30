@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
 from router.common.config import Config
+from router.common.continuation import Stop
 from router.common.seed import set_seed
 from router.models.scorer import SharedScorer
 
@@ -39,7 +42,8 @@ def masked_bce(logits: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor) 
 
 
 def fit_shared(
-    train: TrainingRows, val: TrainingRows, config: Config, device: torch.device
+    train: TrainingRows, val: TrainingRows, config: Config, device: torch.device,
+    *, checkpoint: Path | None = None, stop: Stop | None = None,
 ) -> Fit:
     """Train a masked scorer, select via validation log loss and restore it."""
     set_seed(config["seed"])
@@ -64,7 +68,21 @@ def fit_shared(
     best_loss = float("inf")
     best_epoch = 0
     curve = []
-    for epoch in range(1, settings["epochs"] + 1):
+    if checkpoint is not None and checkpoint.exists():
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        scorer.load_state_dict(saved["scorer"])
+        optimizer.load_state_dict(saved["optimizer"])
+        best_state, best_loss, best_epoch, curve = (
+            saved["best_state"], saved["best_loss"], saved["best_epoch"], saved["curve"],
+        )
+        torch.set_rng_state(saved["cpu_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(saved["cuda_rng"], device)
+    for epoch in range(len(curve) + 1, settings["epochs"] + 1):
+        if stop is not None:
+            stop.check()
+        if epoch - 1 - best_epoch >= settings["patience"]:
+            break
         scorer.train()
         totals = torch.zeros(2, device=device)
         for rows in torch.randperm(len(x_train), device=device).split(batch_size):
@@ -90,9 +108,22 @@ def fit_shared(
             best_epoch = epoch
             best_loss = val_loss
             best_state = {key: value.detach().clone() for key, value in scorer.state_dict().items()}
-        if epoch - best_epoch >= settings["patience"]:
-            break
+        if checkpoint is not None:
+            with TemporaryDirectory(dir=checkpoint.parent) as staging:
+                path = Path(staging) / checkpoint.name
+                torch.save({
+                    "scorer": scorer.state_dict(), "optimizer": optimizer.state_dict(),
+                    "best_state": best_state, "best_loss": best_loss, "best_epoch": best_epoch,
+                    "curve": curve, "cpu_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                }, path)
+                path.replace(checkpoint)
+            if stop is not None:
+                stop.progress = True
+        if stop is not None:
+            stop.check()
     scorer.load_state_dict(best_state)
+    scorer.eval()
     with torch.inference_mode():
         logits = torch.cat([scorer(features) for features in x_val.split(batch_size)]).cpu().numpy()
     return Fit(scorer, logits, curve, best_epoch, best_loss)

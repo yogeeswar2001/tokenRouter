@@ -12,8 +12,9 @@ import torch
 from transformers import AutoModel, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase
 
 from router.common.config import Config
+from router.common.continuation import Stop
 from router.features.prompt import format_prompt
-from router.features.runtime import run_batches
+from router.features.runtime import FeatureProgress, run_batches
 
 
 def truncate_tokens(ids: list[int], max_length: int, head_tokens: int) -> list[int]:
@@ -99,12 +100,16 @@ class PrefillEncoder:
             [value for layer in self.layers for value in pooled[layer]], dim=-1
         )
 
-    def extract(self, texts: Sequence[str], rng: np.random.Generator, timing_count: int) -> PrefillResult:
+    def extract(
+        self, texts: Sequence[str], rng: np.random.Generator, timing_count: int,
+        *, checkpoint: Path | None = None, stop: Stop | None = None,
+    ) -> PrefillResult:
         """Sort batches by length and scatter pooled features into original order."""
         tokens, counts = zip(*(self.tokenize(text) for text in texts), strict=True)
         order = np.argsort([len(ids) for ids in tokens], kind="stable")
-        last = np.empty((len(texts), self.hidden_size), dtype=np.float16)
-        multi = np.empty((len(texts), self.hidden_size * len(self.layers) * 2), dtype=np.float16)
+        progress = FeatureProgress(checkpoint / "vectors" if checkpoint is not None else None, stop)
+        last = progress.array("last", (len(texts), self.hidden_size), np.float16)
+        multi = progress.array("multi", (len(texts), self.hidden_size * len(self.layers) * 2), np.float16)
 
         def encode(rows: slice) -> None:
             selected = order[rows]
@@ -112,17 +117,22 @@ class PrefillEncoder:
             last[selected] = final.cpu().numpy()
             multi[selected] = combined.cpu().numpy()
 
-        run_batches(len(order), self.settings["batch_size"], self.device, encode)
+        run_batches(
+            len(order), self.settings["batch_size"], self.device, encode,
+            start=progress.completed, commit=progress.commit,
+        )
         indices = rng.choice(len(texts), size=min(timing_count, len(texts)), replace=False)
-        timings = []
-        for index in indices:
+        timing = FeatureProgress(checkpoint / "timing" if checkpoint is not None else None, stop)
+        timings = timing.array("latency", (len(indices),), np.float64) if len(indices) else np.empty(0)
+        for position in range(timing.completed, len(indices)):
             start = perf_counter()
-            self.encode_ids([tokens[index]])
+            self.encode_ids([tokens[indices[position]]])
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
-            timings.append((perf_counter() - start) * 1000)
+            timings[position] = (perf_counter() - start) * 1000
+            timing.commit(position + 1)
         lengths = np.asarray(counts, dtype=np.int32)
         return PrefillResult(
             last, multi, lengths, lengths > self.settings["max_length"],
-            float(np.median(timings)) if timings else None, len(timings),
+            float(np.median(timings)) if len(timings) else None, len(timings),
         )
