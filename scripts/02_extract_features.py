@@ -46,6 +46,11 @@ def extract(
     if device.type == "cuda":
         torch.cuda.set_device(device)
         torch.cuda.reset_peak_memory_stats(device)
+        free, total = torch.cuda.mem_get_info(device)
+        LOGGER.info(
+            "%s has %.2f GiB free of %.2f GiB before loading the encoders",
+            torch.cuda.get_device_name(device), free / 1024**3, total / 1024**3,
+        )
     directory = project_path(config["paths"]["processed"])
     dataset = RouterDataset.load(directory)
     splits = load_splits(directory / "splits.json", dataset)
@@ -62,7 +67,10 @@ def extract(
         texts, np.random.default_rng(config["seed"]), timing_count,
         checkpoint=checkpoint / "prefill" if checkpoint is not None else None, stop=stop,
     )
-    prefill_details = {"hidden_size": encoder.hidden_size, "layer_count": encoder.layer_count}
+    prefill_details = {
+        "hidden_size": encoder.hidden_size, "layer_count": encoder.layer_count,
+        "token_chunk_size": encoder.token_chunk_size,
+    }
     del encoder
     if device.type == "cuda":
         torch.cuda.empty_cache()

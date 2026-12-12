@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import numpy as np
 import torch
@@ -61,6 +63,9 @@ class PrefillEncoder:
         self.hidden_size = model.config.hidden_size
         self.layer_count = model.config.num_hidden_layers
         self.layers = tuple(settings["layers"])
+        self.token_chunk_size = settings.get("token_chunk_size")
+        if self.token_chunk_size is not None and self.token_chunk_size < 1:
+            raise ValueError("token_chunk_size must be positive")
         if not self.layers or len(set(self.layers)) != len(self.layers) or any(
             layer < 1 or layer > self.layer_count for layer in self.layers
         ):
@@ -91,14 +96,79 @@ class PrefillEncoder:
         input_ids = padded["input_ids"].to(self.device)
         mask = padded["attention_mask"].to(self.device)
         positions = (mask.cumsum(dim=1) - 1).clamp_min(0)
-        states = self.model(
-            input_ids=input_ids, attention_mask=mask, position_ids=positions,
-            use_cache=False, output_hidden_states=True, return_dict=True,
-        ).hidden_states
-        pooled = {layer: pool(states[layer], mask) for layer in set(self.layers) | {self.layer_count}}
-        return pooled[self.layer_count][0], torch.cat(
-            [value for layer in self.layers for value in pooled[layer]], dim=-1
-        )
+        width = input_ids.shape[1]
+        layers = tuple(dict.fromkeys((*self.layers, self.layer_count)))
+        chunk = self.token_chunk_size or width
+        if chunk >= width:
+            states, _ = self._forward(
+                layers,
+                input_ids=input_ids, attention_mask=mask, position_ids=positions,
+                use_cache=False,
+            )
+            pooled = {layer: pool(states[layer], mask) for layer in layers}
+            return pooled[self.layer_count][0], torch.cat(
+                [value for layer in self.layers for value in pooled[layer]], dim=-1
+            )
+        return self._encode_chunks(input_ids, mask, positions, layers, chunk)
+
+    def _forward(
+        self, layers: tuple[int, ...], **inputs: Any,
+    ) -> tuple[dict[int, torch.Tensor], Any]:
+        """Capture only the requested layers and always release hooks on failure."""
+        states: dict[int, torch.Tensor] = {}
+
+        def capture(layer: int) -> Callable[[torch.nn.Module, tuple[Any, ...], torch.Tensor], None]:
+            def save(_module: torch.nn.Module, _inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+                states[layer] = output
+
+            return save
+
+        # Transformers 4.57's hidden-state recorder installs wrappers that
+        # aren't restored when CUDA OOM unwinds the forward pass.
+        with ExitStack() as hooks:
+            for layer in layers:
+                if layer != self.layer_count:
+                    handle = self.model.layers[layer - 1].register_forward_hook(capture(layer))
+                    hooks.callback(handle.remove)
+            output = self.model(**inputs, output_hidden_states=False, return_dict=True)
+        states[self.layer_count] = output.last_hidden_state
+        return states, output.past_key_values
+
+    def _encode_chunks(
+        self, input_ids: torch.Tensor, mask: torch.Tensor, positions: torch.Tensor,
+        layers: tuple[int, ...], chunk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Carry the KV cache across token blocks and pool over the whole prompt."""
+        past = None
+        sums: dict[int, torch.Tensor] = {}
+        last: dict[int, torch.Tensor] = {}
+        batch = torch.arange(len(mask), device=mask.device)
+        for start in range(0, input_ids.shape[1], chunk):
+            end = min(start + chunk, input_ids.shape[1])
+            states, past = self._forward(
+                layers,
+                input_ids=input_ids[:, start:end], attention_mask=mask[:, :end],
+                position_ids=positions[:, start:end], past_key_values=past,
+                use_cache=True,
+            )
+            current = mask[:, start:end].bool()
+            offsets = torch.arange(end - start, device=mask.device)
+            indices = offsets.masked_fill(~current, -1).amax(dim=1)
+            has_tokens = (indices >= 0).unsqueeze(1)
+            for layer in layers:
+                hidden = states[layer]
+                total = hidden.float().masked_fill(~current.unsqueeze(-1), 0).sum(dim=1)
+                newest = hidden[batch, indices.clamp_min(0)]
+                if layer in sums:
+                    sums[layer] += total
+                    last[layer] = torch.where(has_tokens, newest, last[layer])
+                else:
+                    sums[layer] = total
+                    last[layer] = newest
+            del states, hidden
+        counts = mask.sum(dim=1, keepdim=True)
+        multi = torch.cat([value for layer in self.layers for value in (last[layer], sums[layer] / counts)], dim=-1)
+        return last[self.layer_count], multi
 
     def extract(
         self, texts: Sequence[str], rng: np.random.Generator, timing_count: int,

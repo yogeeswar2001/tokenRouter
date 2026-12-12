@@ -34,6 +34,7 @@ def definition(name: str, config: Config) -> dict[str, Any]:
     return {
         **definition,
         "max_length": source["max_length"], "head_tokens": source["head_tokens"],
+        **({"token_chunk_size": source["token_chunk_size"]} if source.get("token_chunk_size") else {}),
         "layers": ["final"] if name == "prefill_last" else list(source["layers"]),
         "pooling": ["last"] if name == "prefill_last" else ["last", "masked_mean"],
         "final_layer_norm": True,

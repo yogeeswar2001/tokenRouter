@@ -209,13 +209,14 @@ def lomo_view(splits: Splits, held_out: int) -> LomoView
 ### Part 2 (P0): Feature extraction and caching
 
 **Tasks**
-1. `features/prefill.py`: run frozen `Qwen/Qwen2.5-0.5B` in **prefill only** (no generation, no labels). Use `output_hidden_states=True` (HF returns the embedding layer plus one tensor per layer).
-   - Layers `[8, 16, 24]` (config). The last tuple element is the final layer (post final-norm in HF; record this).
+1. `features/prefill.py`: run frozen `Qwen/Qwen2.5-0.5B` in **prefill only** (no generation, no labels). Capture the selected decoder layers with forward hooks and take the final state from the model's normalized output. Remove hooks even if the forward pass fails so batch retries release their tensors.
+   - Layers `[8, 16, 24]` (config). The final layer features use the post-normalization state.
    - Two poolings per layer: **last real token** (respect `padding_side` and the attention mask) and **masked mean**.
    - Feature sets to emit:
      - `prefill_last`: last-token vector of the final layer, shape `[N, 896]` (hidden size **[UNVERIFIED]**: read it from the model config).
      - `prefill_multi`: concatenation of last-token and masked-mean at all configured layers.
    - Truncation: `max_length=2048`, keeping the first 512 and last 1,536 tokens when the prompt is longer. Store per-query `n_tokens` and `truncated` flags. Never truncate silently; report the truncation rate per family. See [long-prompt feature extraction](#13-future-work-long-prompt-feature-extraction) for full-prompt alternatives.
+   - Process retained tokens in blocks of up to 256, carrying the attention KV cache across blocks and pooling over the entire retained sequence. This bounds temporary attention memory while preserving context across blocks.
    - Sort by length for batching, restore the original order, use fp16 on GPU. Batch size is configurable (default 8, auto-reduce on OOM).
    - Record median prefill latency per query (batch-size-1 timing on a sample of 200 queries), saved for Part 10.
 2. `features/semantic.py`: `sentence-transformers/all-mpnet-base-v2` embeddings (768-d), same ordering.

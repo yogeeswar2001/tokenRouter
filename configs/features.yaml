@@ -13,7 +13,8 @@ prefill:
   layers: [8, 16, 24]
   max_length: 2048
   head_tokens: 512
-  batch_size: 8
+  token_chunk_size: 256
+  batch_size: 4
   latency_queries: 200
 semantic:
   model: sentence-transformers/all-mpnet-base-v2
