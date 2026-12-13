@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 from pathlib import Path
 from time import perf_counter
@@ -180,6 +181,23 @@ def train_one(
     )
 
 
+def completed_array_runs(array_ids: list[int]) -> list[Path]:
+    """Find finished local training runs from the selected Slurm arrays."""
+    jobs = project_path("artifacts/cook_jobs")
+    runs: dict[Path, None] = {}
+    for array_id in array_ids:
+        completed = []
+        for pointer in sorted(jobs.glob(f"{array_id}_*/run.json")):
+            record = json.loads(pointer.read_text(encoding="utf-8"))
+            run = Path(record["run"])
+            if record["stage"].startswith("train_") and (run / "summary.json").is_file():
+                completed.append(run)
+        if not completed:
+            raise ValueError(f"No completed training runs found for array {array_id} under {jobs}")
+        runs.update(dict.fromkeys(completed))
+    return list(runs)
+
+
 def main(stop: Stop | None = None) -> int:
     """Select one training fold, tuning, publication or restore."""
     parser = script_parser(__doc__ or "", "configs/train.yaml")
@@ -189,6 +207,8 @@ def main(stop: Stop | None = None) -> int:
     group.add_argument("--fold-index", type=int, help="Zero for the full pool, 1 onward for evaluation folds.")
     group.add_argument("--tune", action="store_true")
     group.add_argument("--publish-only", type=Path)
+    group.add_argument("--publish-array", nargs="+", type=int, metavar="JOB_ID",
+                       help="Publish completed runs from one or more Slurm arrays.")
     group.add_argument("--restore-receipt", type=Path)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--write-tuned-config", action="store_true")
@@ -220,6 +240,21 @@ def main(stop: Stop | None = None) -> int:
             parser.error("--publish-only needs hf_repo in the config or --publish-to")
         LOGGER.info("Saved Hub receipt to %s", publish_bundle(args.publish_only, repo_id))
         return 0
+    if args.publish_array:
+        if not repo_id:
+            parser.error("--publish-array needs hf_repo in the config or --publish-to")
+        runs = completed_array_runs(args.publish_array)
+        failures = 0
+        for run in runs:
+            if stop is not None:
+                stop.check()
+            try:
+                LOGGER.info("Saved Hub receipt to %s", publish_bundle(run, repo_id))
+            except Exception as error:
+                failures += 1
+                LOGGER.error("Hub upload failed (%s) for %s", type(error).__name__, run)
+        LOGGER.info("Published %d/%d runs to %s", len(runs) - failures, len(runs), repo_id)
+        return int(failures > 0)
     feature_config = load_config(project_path(config["paths"]["features_config"]))
     device = select_device(config["device"])
     if device.type == "cpu":

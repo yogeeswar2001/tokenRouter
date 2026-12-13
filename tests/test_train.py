@@ -1,5 +1,6 @@
 """Check masked optimization, learning on known data and bundle recovery."""
 
+import json
 import runpy
 import sys
 from pathlib import Path
@@ -77,6 +78,35 @@ def test_masked_bce_excludes_values_and_gradients() -> None:
     assert logits.grad[0, 1] == 0
 
 
+def test_publish_array_backfills_completed_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts/03_train.py"
+    main = runpy.run_path(str(script))["main"]
+    config = tmp_path / "train.yaml"
+    config.write_text("hf_repo: owner/router\n")
+    first = tmp_path / "first"
+    retry = tmp_path / "retry"
+    for run in (first, retry):
+        run.mkdir()
+        (run / "summary.json").write_text("{}")
+        (run / "hub_backup.json").write_text("{}")
+    for task, run in (("10535_0", first), ("10535_1", tmp_path / "incomplete"),
+                      ("10632_0", first), ("10632_1", retry)):
+        folder = tmp_path / "artifacts/cook_jobs" / task
+        folder.mkdir(parents=True)
+        (folder / "run.json").write_text(json.dumps({"stage": "train_semantic", "run": str(run)}))
+    publications = []
+
+    def publish(run: Path, repo: str) -> Path:
+        publications.append((run, repo))
+        return run / "hub_backup.json"
+
+    monkeypatch.setattr(sys, "argv", [str(script), "--config", str(config), "--publish-array", "10535", "10632"])
+    monkeypatch.setitem(main.__globals__, "project_path", lambda path: tmp_path / path)
+    monkeypatch.setitem(main.__globals__, "publish_bundle", publish)
+    assert main() == 0
+    assert publications == [(first, "owner/router"), (retry, "owner/router")]
+
+
 def test_training_nears_synthetic_bayes_optimum() -> None:
     rng = np.random.default_rng(14)
     x = rng.normal(size=(4200, 8)).astype(np.float32)
@@ -113,6 +143,9 @@ def test_private_backup_retry_and_restore(tmp_path: Path, monkeypatch: pytest.Mo
         {"definition": {"model": "encoder", "revision": "revision-one"}},
         {"seed": 42}, 1.2,
     )
+    reports = ("summary.json", "training_curve.csv", "reliability.json", "timing.json")
+    for name in (*reports, "unrelated.txt"):
+        (run / name).write_text("report data", encoding="utf-8")
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
     monkeypatch.setattr(constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
@@ -132,9 +165,12 @@ def test_private_backup_retry_and_restore(tmp_path: Path, monkeypatch: pytest.Mo
         def repo_info(self, **kwargs):
             return SimpleNamespace(private=True)
 
-        def upload_folder(self, **kwargs):
-            assert kwargs["path_in_repo"] == "runs/run-one"
-            assert set(kwargs["allow_patterns"]) == {"weights.safetensors", "metadata.json", "manifest.json"}
+        def create_commit(self, **kwargs):
+            assert {op.path_in_repo: Path(op.path_or_fileobj) for op in kwargs["operations"]} == {
+                **{f"runs/run-one/{name}": run / "bundle" / name
+                   for name in ("weights.safetensors", "metadata.json", "manifest.json")},
+                **{f"runs/run-one/metrics/{name}": run / name for name in reports},
+            }
             attempts.append(kwargs)
             if len(attempts) == 1:
                 raise OSError("unavailable")
@@ -153,6 +189,7 @@ def test_private_backup_retry_and_restore(tmp_path: Path, monkeypatch: pytest.Mo
     assert load_bundle(run / "bundle").encoder_version == bundle.encoder_version
     assert not (run / "hub_backup.json").exists()
     receipt = hub.publish_bundle(run, "owner/router")
+    assert json.loads(receipt.read_text())["metrics"] == [f"metrics/{name}" for name in reports]
     restored = hub.restore_bundle(receipt, tmp_path / "restored")
     example = torch.randn(6, 5)
     torch.testing.assert_close(bundle.scorer(example), restored.scorer(example), rtol=0, atol=0)

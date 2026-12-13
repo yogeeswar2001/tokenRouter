@@ -8,14 +8,16 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 
 from router.common.runs import write_json
 from router.models.bundle import BUNDLE_FILES, TrainedRouter, load_bundle
 
+METRIC_FILES = ("summary.json", "training_curve.csv", "reliability.json", "timing.json")
+
 
 def publish_bundle(run: Path, repo_id: str) -> Path:
-    """Upload explicit bundle files and retain a pinned publication receipt."""
+    """Publish bundle files and available training reports in the same commit."""
     directory = run / "bundle"
     load_bundle(directory)
     api = HfApi()
@@ -23,13 +25,22 @@ def publish_bundle(run: Path, repo_id: str) -> Path:
     if not api.repo_info(repo_id=repo_id, repo_type="model").private:
         raise ValueError("Router backups require a private Hugging Face model repository")
     subfolder = f"runs/{run.name}"
-    commit = api.upload_folder(
-        repo_id=repo_id, repo_type="model", folder_path=directory,
-        path_in_repo=subfolder, allow_patterns=list(BUNDLE_FILES),
-        commit_message=f"Back up router bundle {run.name}",
+    metrics = [name for name in METRIC_FILES if (run / name).is_file()]
+    files = {name: directory / name for name in BUNDLE_FILES}
+    files.update({f"metrics/{name}": run / name for name in metrics})
+    commit = api.create_commit(
+        repo_id=repo_id, repo_type="model",
+        operations=[
+            CommitOperationAdd(path_in_repo=f"{subfolder}/{name}", path_or_fileobj=path)
+            for name, path in files.items()
+        ],
+        commit_message=f"Back up router run {run.name}",
     )
     receipt = run / "hub_backup.json"
-    write_json(receipt, {"repo_id": repo_id, "subfolder": subfolder, "revision": commit.oid})
+    write_json(receipt, {
+        "repo_id": repo_id, "subfolder": subfolder, "revision": commit.oid,
+        "metrics": [f"metrics/{name}" for name in metrics],
+    })
     return receipt
 
 

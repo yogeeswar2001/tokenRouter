@@ -85,6 +85,12 @@ The training jobs allow Hub access by default. Use `HF_HUB_OFFLINE=1` when submi
 PYTHONPATH=src .venv/bin/python scripts/03_train.py --publish-only artifacts/runs/RUN_ID
 ```
 
+Each upload also includes `metrics/summary.json`, `metrics/training_curve.csv`, `metrics/reliability.json`, and `metrics/timing.json` when those files are present. To backfill training reports for completed runs on Cook, pass the original and retry Slurm array IDs. The command reads the saved runs and uploads their files.
+
+```bash
+PYTHONPATH=src .venv/bin/python scripts/03_train.py --publish-array ORIGINAL_ARRAY_ID RETRY_ARRAY_ID
+```
+
 Keep the run's `hub_backup.json` receipt. Use it from your local checkout to restore the same bundle and verify its checksums.
 
 ```bash
