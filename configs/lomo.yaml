@@ -1,0 +1,18 @@
+seed: 3407
+paths:
+  features_config: configs/features.yaml
+  train_config: configs/train.yaml
+  runs: artifacts/runs
+device: cpu
+anchor_budgets: [10, 25, 50, 100, 200]
+anchor_seeds: [3407, 3408, 3409, 3410, 3411]
+strategies: [random, stratified, active]
+prior_scales: [0.25, 0.5, 1.0, 2.0]
+dev_budget: 50
+kappa: 1.0
+active_distance_fraction: 0.05
+bootstrap_samples: 1000
+reference_budget: 100
+calibration_budget: 50
+probe_folds: 1
+no_prior_ablation: true

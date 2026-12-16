@@ -113,6 +113,34 @@ PYTHONPATH=src .venv/bin/python scripts/03_train.py \
 - Instrument label access. Confirm each strategy stays within its label budget and reads only selected anchors. Check that fitting updates the new model's vector and bias with the shared projector, scorer and calibration frozen. Verify shared anchor IDs in the main comparison and shared initial anchor IDs in the active comparison.
 - Run `scripts/04_run_lomo.py --smoke` on three models and two families and check the spec's ten-minute target. On Cook, complete the full run for at least eight held-out models across `semantic`, `prefill_last` and `prefill_multi`. Verify that the outputs contain separate in-distribution and OOD results, per-model metrics and the data needed to regenerate the figures and confidence intervals.
 
+### Run Part 3 on Cook
+
+From the project root, submit the smoke job and follow its log.
+
+```bash
+smoke_lomo=$(sbatch --parsable cluster/router_onboarding.sbatch --smoke)
+tail -F "router-onboarding-${smoke_lomo}.out"
+```
+
+For a fresh run, submit Parts 2 and 3 together. The script captures the new training array ID from Slurm and passes it to Part 3. Part 3 starts after the entire training array succeeds.
+
+```bash
+bash cluster/submit_router_training.sh --with-onboarding
+```
+
+If the Part 2 runs are already saved, submit Part 3 directly. It finds the completed held-out bundles in `artifacts/runs` using their saved feature and held-out model IDs.
+
+```bash
+lomo_job=$(sbatch --parsable cluster/router_onboarding.sbatch)
+tail -F "router-onboarding-${lomo_job%%;*}.out"
+```
+
+If several experiments produced bundles for the same held-out model and feature, select the experiment with `--training-runs` followed by the folder containing its Part 2 runs, or with `--arrays` followed by its original training array ID and any retry array IDs. Part 3 saves the selected bundle paths when the job starts so a requeue uses the same inputs.
+
+The job uses four CPU cores in the `k80` partition and the existing project virtual environment. It loads local Part 2 feature files and saved fold bundles, and trains small dev-only projectors to select prior scale and calibration. The Cook login node only submits and monitors the job. A ten-minute Slurm warning triggers a requeue after durable progress. The job resumes saved dev training, experiment shards and report checkpoints from its run directory.
+
+The log prints the run directory when training starts and when the experiment finishes. In that directory, start with `summary.json`, `onboarding_curves.png`, `label_efficiency.csv` and `calibration_50.png`. Use `per_model_metrics.csv` and `confidence_intervals.csv` for per-model and paired comparisons. The shard directories under `folds/` hold query predictions and selected anchors, including both raw and calibrated probabilities. The within-family difficulty probe runs on the first evaluation fold by default. Set `--override probe_folds=15` to run it across all 15 folds. The full run includes the constant and prior-only baselines and the optional no-prior ablation.
+
 ## Part 4. Implement routing, offline replay and the gateway
 
 ### What to implement
