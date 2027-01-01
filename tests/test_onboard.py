@@ -22,6 +22,18 @@ def test_map_recovers_direction_and_regularizes_separation():
     assert np.isfinite(fit_map(z[:10], np.ones(10), prior, 1.0)).all()
 
 
+def test_weak_prior_converges_with_ill_conditioned_features():
+    rng = np.random.default_rng(13)
+    z = rng.normal(size=(100, 32)) * np.geomspace(1, 1e-4, 32)
+    y = (z[:, 0] + rng.normal(scale=0.15, size=100) > 0).astype(float)
+    scale = 100.0
+    fit = fit_map(z, y, np.zeros(33), scale)
+
+    x = np.column_stack((z, np.ones(len(z))))
+    gradient = x.T @ (expit(x @ fit) - y) + fit / scale**2
+    assert np.linalg.norm(gradient, ord=np.inf) < 1e-5
+
+
 def test_predictive_limits_and_conservative_score():
     z = np.array([[-1.0], [0.0], [1.0]])
     w = np.array([2.0, 1.0])

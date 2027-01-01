@@ -42,7 +42,21 @@ def fit_map(
 
     solution = minimize(objective, mu0, jac=True, method="L-BFGS-B", options={"ftol": 1e-10, "maxiter": 500})
     if not solution.success or not np.isfinite(solution.x).all():
-        raise RuntimeError(f"Onboarding fit failed: {solution.message}")
+        # Weak priors can make correlated prompt features slow to fit with L-BFGS.
+        # Reuse its iterate and solve the same objective with exact curvature.
+        def hessian(w):
+            logits = x @ w
+            variance = expit(logits) * expit(-logits)
+            return x.T @ (variance[:, None] * x) + precision
+
+        initial = solution.x if np.isfinite(solution.x).all() else mu0
+        retry = minimize(
+            objective, initial, jac=True, hess=hessian, method="trust-exact",
+            options={"gtol": 1e-6, "maxiter": 200},
+        )
+        if not retry.success or not np.isfinite(retry.x).all():
+            raise RuntimeError(f"Onboarding fit failed: L-BFGS-B: {solution.message}; trust-exact: {retry.message}")
+        return retry.x
     return solution.x
 
 

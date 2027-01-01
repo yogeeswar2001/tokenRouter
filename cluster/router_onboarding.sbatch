@@ -36,7 +36,8 @@ forward() {
 trap 'forward USR1' USR1
 trap 'forward TERM' TERM INT
 
-.venv/bin/python -u scripts/04_run_lomo.py "$@" --work-dir "artifacts/cook_jobs/$SLURM_JOB_ID" &
+# An explicit --work-dir can resume an earlier job's checkpoints.
+.venv/bin/python -u scripts/04_run_lomo.py --work-dir "artifacts/cook_jobs/$SLURM_JOB_ID" "$@" &
 worker=$!
 if [[ -n "$warning" ]]; then kill "-$warning" "$worker" 2>/dev/null || true; fi
 while true; do
