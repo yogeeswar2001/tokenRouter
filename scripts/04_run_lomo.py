@@ -22,8 +22,25 @@ from router.eval.lomo_report import build_report, difficulty_probe
 from router.features.cache import FEATURE_NAMES, cache_root, load_features, query_rows
 from router.features.runtime import select_device
 from router.models.bundle import load_bundle
+from router.models.hub import publish_onboarding
 
 LOGGER = logging.getLogger(__name__)
+
+
+def publish_results(run: Path, repo_id: str | None, stop: Stop) -> int:
+    if not repo_id:
+        return 0
+    stop.check()
+    receipt = run / "hub_backup.json"
+    if receipt.is_file() and json.loads(receipt.read_text(encoding="utf-8"))["repo_id"] == repo_id:
+        LOGGER.info("Onboarding results already backed up. Hub receipt: %s", receipt)
+        return 0
+    try:
+        LOGGER.info("Saved Hub receipt to %s", publish_onboarding(run, repo_id))
+    except Exception as error:
+        LOGGER.error("Hub upload failed for %s. The reports are saved locally. Retry with --publish-only. %s", run, error)
+        return 1
+    return 0
 
 
 def smoke_subset(dataset: RouterDataset, splits: Splits, rows: np.ndarray):
@@ -60,11 +77,24 @@ def main(stop: Stop) -> int:
     source.add_argument("--training-runs", type=Path,
                         help="Folder containing Part 2 run directories. Defaults to the configured Part 2 runs path.")
     source.add_argument("--smoke", action="store_true", help="Train and evaluate a three-model, two-family subset.")
+    source.add_argument("--publish-only", type=Path, metavar="RUN_DIR",
+                        help="Upload a completed onboarding run without repeating evaluation.")
+    parser.add_argument("--publish-to", help="Private Hugging Face model repository ID.")
     parser.add_argument("--work-dir", type=Path, help="Persist work across Slurm allocations.")
     args = parser.parse_args()
     config = load_config(args.config, args.override)
-    feature_cfg = load_config(project_path(config["paths"]["features_config"]))
     training = load_config(project_path(config["paths"]["train_config"]))
+    repo_id = args.publish_to if args.publish_to is not None else training.get("hf_repo")
+    if repo_id is not None and not isinstance(repo_id, str):
+        parser.error("hf_repo must be a repository ID or null")
+    repo_id = (repo_id or "").strip() or None
+    if args.publish_only:
+        if not repo_id:
+            parser.error("--publish-only needs hf_repo in the training config or --publish-to")
+        return publish_results(args.publish_only, repo_id, stop)
+    if args.smoke:
+        repo_id = None
+    feature_cfg = load_config(project_path(config["paths"]["features_config"]))
     dataset_root = project_path(feature_cfg["paths"]["processed"])
     dataset = RouterDataset.load(dataset_root)
     splits = load_splits(dataset_root / "splits.json", dataset)
@@ -133,7 +163,7 @@ def main(stop: Stop) -> int:
            start_run("lomo", resolved))
     LOGGER.info("Part 3 run directory: %s", run)
     if (run / "summary.json").is_file():
-        return 0
+        return publish_results(run, repo_id, stop)
     choices = tune_dev(run, dataset, splits, features, training, config, device, stop)
     LOGGER.info("Dev onboarding settings: %s", choices)
     for index, held_out in enumerate(splits.eval_models):
@@ -166,7 +196,8 @@ def main(stop: Stop) -> int:
     summary = build_report(run, config, stop)
     write_json(run / "summary.json", {**summary, "smoke": args.smoke, "dev_settings": choices})
     LOGGER.info("Finished Part 3. Results: %s", run)
-    return 0
+    stop.progress = True
+    return publish_results(run, repo_id, stop)
 
 
 if __name__ == "__main__":

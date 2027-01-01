@@ -141,6 +141,14 @@ The job uses four CPU cores in the `k80` partition and the existing project virt
 
 The log prints the run directory when training starts and when the experiment finishes. In that directory, start with `summary.json`, `onboarding_curves.png`, `label_efficiency.csv` and `calibration_50.png`. Use `per_model_metrics.csv` and `confidence_intervals.csv` for per-model and paired comparisons. The shard directories under `folds/` hold query predictions and selected anchors, including both raw and calibrated probabilities. The within-family difficulty probe runs on the first evaluation fold by default. Set `--override probe_folds=15` to run it across all 15 folds. The full run includes the constant and prior-only baselines and the optional no-prior ablation.
 
+Full onboarding runs upload their reports, plots and `evaluation_shards.zip` under `onboarding/<run-id>/` in the private Hugging Face model repository configured by `hf_repo` in `configs/train.yaml`. The archive contains the per-query predictions, anchor selections and per-shard metrics. The job writes `hub_backup.json` locally once the upload succeeds. Set `hf_repo: null` to keep results local, or pass `--publish-to` to choose a private model repository for the current submission. Smoke runs save locally.
+
+To publish a completed run or retry an upload, submit an upload-only job from the project root.
+
+```bash
+sbatch cluster/router_onboarding.sbatch --publish-only artifacts/runs/RUN_ID
+```
+
 ## Part 4. Implement routing, offline replay and the gateway
 
 ### What to implement

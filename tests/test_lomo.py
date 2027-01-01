@@ -5,6 +5,8 @@ import runpy
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -18,6 +20,7 @@ from router.data.schema import RouterDataset
 from router.data.splits import Splits, save_splits
 from router.eval import lomo
 from router.features.cache import FEATURE_NAMES, config_hash, definition, save_features
+from router.models import hub
 from router.models.bundle import save_bundle
 from router.models.scorer import SharedScorer
 
@@ -68,6 +71,29 @@ def test_lomo_reuses_part_two_folds_and_resumes(tmp_path, monkeypatch):
     config_path.write_text(yaml.safe_dump(config))
     script = root / "scripts/04_run_lomo.py"
     work = tmp_path / "job"
+    uploads = []
+
+    class PrivateHub:
+        def create_repo(self, *, repo_id, repo_type, private, exist_ok):
+            assert repo_type == "model" and private and exist_ok
+
+        def repo_info(self, *, repo_id, repo_type):
+            return SimpleNamespace(private=True)
+
+        def create_commit(self, *, repo_id, repo_type, operations, commit_message):
+            files = {Path(op.path_in_repo).name: op for op in operations}
+            assert {"summary.json", "metrics.parquet", "calibration_10.png"} <= files.keys()
+            assert all(op.path_in_repo.startswith("onboarding/") for op in operations)
+            with ZipFile(files["evaluation_shards.zip"].path_or_fileobj) as archive:
+                members = archive.namelist()
+                assert len(members) == 27
+                assert "folds/2/semantic/random-9/predictions.parquet" in members
+                assert "folds/2/semantic/random-9/anchors.parquet" in members
+                assert all(Path(member).suffix == ".parquet" for member in members)
+            uploads.append(repo_id)
+            return SimpleNamespace(oid="commit-hash")
+
+    monkeypatch.setattr(hub, "HfApi", PrivateHub)
     monkeypatch.setattr(lomo, "project_path", lambda value: tmp_path / value)
     monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / "matplotlib"))
     argv = [str(script), "--config", str(config_path), "--work-dir", str(work)]
@@ -95,6 +121,10 @@ def test_lomo_reuses_part_two_folds_and_resumes(tmp_path, monkeypatch):
     assert shard.stat().st_mtime_ns == shard_modified
     result = Path(json.loads((work / "run.json").read_text())["run"])
     summary = json.loads((result / "summary.json").read_text())
+    receipt = json.loads((result / "hub_backup.json").read_text())
+    assert receipt["repo_id"] == training["hf_repo"]
+    assert receipt["subfolder"] == f"onboarding/{result.name}"
+    assert receipt["shards"] == 9
     assert summary["shards"] == 9
     assert summary["held_out_models"] == [ids[2]]
     assert set(summary["variants"]) == {*FEATURE_NAMES, "constant", "prior_only", "no_prior"}
@@ -120,3 +150,11 @@ def test_lomo_reuses_part_two_folds_and_resumes(tmp_path, monkeypatch):
     modified = (result / "summary.json").stat().st_mtime_ns
     assert main(Stop()) == 0
     assert (result / "summary.json").stat().st_mtime_ns == modified
+    assert uploads == [training["hf_repo"]]
+
+    # A completed run can be published on its own even when the dataset is unavailable.
+    shutil.rmtree(dataset_path)
+    monkeypatch.setattr(sys, "argv", [str(script), "--config", str(config_path), "--publish-only", str(result),
+                                      "--publish-to", "owner/other-private-repo"])
+    assert main(Stop()) == 0
+    assert uploads == [training["hf_repo"], "owner/other-private-repo"]
